@@ -1010,7 +1010,7 @@ button, input { font: inherit; color: inherit; }
   let storageLocked = false, unreadableRaw = null, savedStamp = 0, persistState = null, saveWarned = false;
 
   const isRun = function (r) { return !!r && typeof r === 'object' && typeof r.start === 'number' && typeof r.total === 'number'; };
-  const runKey = function (r) { return r.start + '|' + r.total + '|' + (r.name || ''); };
+  const runKey = function (r) { return Math.floor(r.start / 1000) + '|' + Math.floor(r.total / 1000) + '|' + (r.name || ''); };
   function mergeRuns(a, b) {
     const seen = {}, out = [];
     a.concat(b).forEach(function (r) { if (!isRun(r)) return; const k = runKey(r); if (!seen[k]) { seen[k] = 1; out.push(r); } });
@@ -1123,23 +1123,199 @@ button, input { font: inherit; color: inherit; }
     saveFile('quiet-timer-backup-' + ymd(Date.now()) + '.json', new Blob([JSON.stringify(backupObject(), null, 1)], { type: 'application/json' }));
     const m = readMeta(); m.fileBackup = Date.now(); writeMeta(m); renderDataCard();
   }
-  function addSessions(incoming, why) {
+  function addSessions(incoming, why, source) {
     const list = (incoming || []).filter(isRun);
-    if (!list.length) { toast('There are no sessions in that backup.'); return; }
+    if (!list.length) { toast('There are no sessions in that file.'); return; }
     try { const old = localStorage.getItem(KEY); if (old) snapshot(old, why); } catch (e) { /* ignore */ }
-    const before = runs.length;
+    const have = {}, fresh = [];
+    runs.forEach(function (r) { have[runKey(r)] = 1; });
+    list.forEach(function (r) { const k = runKey(r); if (!have[k]) { have[k] = 1; fresh.push(r); } });
+    const logs = fresh.reduce(function (t, r) { return t + (r.sessions ? r.sessions.length : 0); }, 0);
     runs = mergeRuns(runs, list);
-    const added = runs.length - before;
     save(); renderHistory(); renderAll();
-    toast(added ? 'Added back ' + added + (added === 1 ? ' session.' : ' sessions.') : 'Everything in that backup is already here.');
+    toast(fresh.length ? (source || 'Added back') + ' ' + plural(fresh.length, 'session') + (logs ? ' and ' + plural(logs, 'log') : '') + '.' : 'Everything in that file is already here.');
   }
-  function importFile(file) {
-    const rd = new FileReader();
-    rd.onload = function () {
-      try { const d = JSON.parse(String(rd.result)); addSessions(Array.isArray(d) ? d : d.runs, 'before importing a file'); }
-      catch (e) { toast('That file could not be read.'); }
+
+  /* ---- reading the Excel / CSV you exported from History (no library, works offline) ---- */
+  async function readZip(buf) {
+    const dv = new DataView(buf), u8 = new Uint8Array(buf), td = new TextDecoder();
+    let eocd = -1;
+    for (let i = u8.length - 22; i >= Math.max(0, u8.length - 65557); i--) { if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; } }
+    if (eocd < 0) throw new Error('not a zip');
+    const count = dv.getUint16(eocd + 10, true), files = {};
+    let p = dv.getUint32(eocd + 16, true);
+    for (let n = 0; n < count && dv.getUint32(p, true) === 0x02014b50; n++) {
+      const nlen = dv.getUint16(p + 28, true), xlen = dv.getUint16(p + 30, true), clen = dv.getUint16(p + 32, true);
+      files[td.decode(u8.subarray(p + 46, p + 46 + nlen))] = { method: dv.getUint16(p + 10, true), size: dv.getUint32(p + 20, true), off: dv.getUint32(p + 42, true) };
+      p += 46 + nlen + xlen + clen;
+    }
+    return {
+      has: function (name) { return !!files[name]; },
+      text: async function (name) {
+        const f = files[name]; if (!f) return null;
+        const start = f.off + 30 + dv.getUint16(f.off + 26, true) + dv.getUint16(f.off + 28, true), data = u8.subarray(start, start + f.size);
+        if (f.method === 0) return td.decode(data);
+        if (f.method !== 8) throw new Error('unsupported zip');
+        if (typeof DecompressionStream === 'undefined') throw new Error('no inflate');
+        return td.decode(await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+      }
     };
-    rd.readAsText(file);
+  }
+  const colIndex = function (ref) { let n = 0; /^[A-Z]+/.exec(ref)[0].split('').forEach(function (ch) { n = n * 26 + ch.charCodeAt(0) - 64; }); return n - 1; };
+  function sheetRows(doc, shared) {
+    const rows = [];
+    Array.from(doc.getElementsByTagName('row')).forEach(function (row) {
+      const arr = [];
+      Array.from(row.getElementsByTagName('c')).forEach(function (c) {
+        const t = c.getAttribute('t'), v = c.getElementsByTagName('v')[0], is = c.getElementsByTagName('is')[0];
+        let val = null;
+        if (t === 's' && v) val = shared[Number(v.textContent)];
+        else if (t === 'inlineStr' && is) val = Array.from(is.getElementsByTagName('t')).map(function (x) { return x.textContent; }).join('');
+        else if (v) val = (t === 'str' || t === 'e' || t === 'b') ? v.textContent : Number(v.textContent);
+        arr[colIndex(c.getAttribute('r'))] = val;
+      });
+      rows.push(arr);
+    });
+    return rows;
+  }
+  async function readXlsx(buf) {
+    const z = await readZip(buf), parse = function (t) { return new DOMParser().parseFromString(t, 'application/xml'); };
+    const wb = parse(await z.text('xl/workbook.xml')), rels = parse(await z.text('xl/_rels/workbook.xml.rels')), target = {}, sheets = [];
+    Array.from(rels.getElementsByTagName('Relationship')).forEach(function (r) { target[r.getAttribute('Id')] = r.getAttribute('Target'); });
+    const shared = z.has('xl/sharedStrings.xml')
+      ? Array.from(parse(await z.text('xl/sharedStrings.xml')).getElementsByTagName('si')).map(function (si) { return Array.from(si.getElementsByTagName('t')).map(function (t) { return t.textContent; }).join(''); })
+      : [];
+    for (const sh of Array.from(wb.getElementsByTagName('sheet'))) {
+      const path = (target[sh.getAttribute('r:id')] || '').replace(/^\/?(xl\/)?/, 'xl/'), xml = path.length > 3 ? await z.text(path) : null;
+      if (xml) sheets.push({ name: sh.getAttribute('name') || '', rows: sheetRows(parse(xml), shared) });
+    }
+    return sheets;
+  }
+  function parseCSV(text) {
+    text = text.replace(/^\uFEFF/, '');
+    const first = text.split(/\r?\n/)[0] || '', d = (first.split(';').length > first.split(',').length) ? ';' : ',';
+    const rows = []; let row = [], cell = '', q = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (q) { if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += ch; }
+      else if (ch === '"') q = true;
+      else if (ch === d) { row.push(cell); cell = ''; }
+      else if (ch === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; }
+      else if (ch !== '\r') cell += ch;
+    }
+    if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+    return rows;
+  }
+
+  /* dates and times may be text ("2026-11-12", "17:16:01") or, if the file was re-saved in Excel, numbers */
+  const norm = function (h) { return String(h == null ? '' : h).trim().toLowerCase(); };
+  function headerMap(row) { const m = {}; (row || []).forEach(function (h, i) { if (m[norm(h)] === undefined) m[norm(h)] = i; }); return m; }
+  const findCol = function (m, names) { for (let i = 0; i < names.length; i++) if (m[names[i]] !== undefined) return m[names[i]]; return -1; };
+  function toDay(v) {
+    if (typeof v === 'number') { const d = new Date(Math.round((Math.floor(v) - 25569) * 86400000)); return { y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate() }; }
+    const m = /^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})/.exec(String(v == null ? '' : v).trim());
+    return m ? { y: +m[1], m: +m[2], d: +m[3] } : null;
+  }
+  function toSecs(v) {
+    if (v == null || v === '') return null;
+    if (typeof v === 'number') return Math.round(v * 86400);
+    const m = /^\s*(\d+):(\d{1,2})(?::(\d{1,2}))?/.exec(String(v));
+    return m ? (+m[1]) * 3600 + (+m[2]) * 60 + (+(m[3] || 0)) : null;
+  }
+  const sameDay = function (a, b) { return !!a && !!b && a.y === b.y && a.m === b.m && a.d === b.d; };
+  const msAt = function (day, secs) { return new Date(day.y, day.m - 1, day.d, Math.floor(secs / 3600), Math.floor(secs % 3600 / 60), Math.floor(secs % 60)).getTime(); };
+  const splitTags = function (v) { return String(v == null ? '' : v).split(/[;,]/).map(function (x) { return x.trim(); }).filter(Boolean).slice(0, 8); };
+
+  /* turn the rows of a "Runs" table into run objects */
+  function readRunRows(rows) {
+    const hm = headerMap(rows[0]), col = function (n) { return findCol(hm, n); };
+    const c = { name: col(['name']), tags: col(['tags']), mode: col(['mode']), sd: col(['start date']), st: col(['start time']), ed: col(['stop date']), et: col(['stop time']),
+      tot: col(['total (h:mm:ss)', 'run total (h:mm:ss)']), toth: col(['total (hours)', 'run total (hours)']), pau: col(['paused (h:mm:ss)']), pn: col(['pauses']) };
+    if (c.sd < 0 || c.st < 0 || (c.tot < 0 && c.toth < 0)) throw new Error('format');
+    const list = [];
+    rows.slice(1).forEach(function (row) {
+      const day = toDay(row[c.sd]), t0 = toSecs(row[c.st]);
+      let tot = c.tot >= 0 ? toSecs(row[c.tot]) : null;
+      if (tot == null && c.toth >= 0 && typeof row[c.toth] === 'number') tot = row[c.toth] * 3600;
+      if (!day || t0 == null || tot == null) return;
+      const pau = c.pau >= 0 ? toSecs(row[c.pau]) : null, pn = c.pn >= 0 && row[c.pn] !== '' && row[c.pn] != null ? Number(row[c.pn]) : null;
+      list.push({ name: c.name >= 0 ? String(row[c.name] == null ? '' : row[c.name]) : '', tags: c.tags >= 0 ? splitTags(row[c.tags]) : [], mode: /count|down/i.test(String(row[c.mode] || '')) ? 'down' : 'up',
+        startDay: day, startT: t0, stopDay: c.ed >= 0 ? toDay(row[c.ed]) : null, stopT: c.et >= 0 ? toSecs(row[c.et]) : null, totalS: tot, pausedS: pau, pauses: isNaN(pn) ? null : pn });
+    });
+    return list;
+  }
+  /* turn the rows of a "Sessions" (logs) table into log objects */
+  function readLogRows(rows) {
+    const hm = headerMap(rows[0]), col = function (n) { return findCol(hm, n); };
+    const c = { name: col(['name']), sd: col(['start date']), n: col(['session #']), dur: col(['duration (h:mm:ss)', 'session (h:mm:ss)']), at: col(['logged at']), el: col(['timer at log (h:mm:ss)']) };
+    const list = [];
+    if (c.sd < 0 || c.dur < 0 || c.at < 0) return list;
+    rows.slice(1).forEach(function (row) {
+      const day = toDay(row[c.sd]), dur = toSecs(row[c.dur]), at = toSecs(row[c.at]);
+      if (day && dur != null && at != null) list.push({ name: c.name >= 0 ? String(row[c.name] == null ? '' : row[c.name]) : '', day: day, n: c.n >= 0 ? Number(row[c.n]) : 0, durS: dur, atT: at, elS: c.el >= 0 ? toSecs(row[c.el]) : null });
+    });
+    return list;
+  }
+  /* put the logs into the right run, even when two runs share a name and a day */
+  function buildRuns(runObjs, logObjs) {
+    const out = runObjs.map(function (o) {
+      const start = msAt(o.startDay, o.startT), total = Math.round(o.totalS * 1000), paused = o.pausedS == null ? undefined : Math.round(o.pausedS * 1000);
+      const stop = o.stopDay && o.stopT != null ? msAt(o.stopDay, o.stopT) : start + total + (paused || 0);
+      const r = { id: stop, name: o.name || 'Untitled', tags: o.tags, start: start, stop: stop, total: total, mode: o.mode, target: 0, sessions: [], o: o };
+      if (paused !== undefined) { r.paused = paused; r.pauses = o.pauses == null ? (paused ? 1 : 0) : o.pauses; }
+      return r;
+    });
+    logObjs.forEach(function (g) {
+      const cands = g.runIdx !== undefined ? [out[g.runIdx]] : out.filter(function (r) { return r.o.name === g.name && sameDay(r.o.startDay, g.day); });
+      let best = null;
+      cands.forEach(function (r) {
+        let at = msAt(r.o.startDay, g.atT); if (at < r.start - 1000) at += 86400000;
+        if (at >= r.start - 1000 && at <= r.stop + 1000 && (!best || r.start < best.r.start)) best = { r: r, at: at };
+      });
+      if (!best && cands.length) { const r = cands[0]; best = { r: r, at: msAt(r.o.startDay, g.atT) }; }
+      if (best) best.r.sessions.push({ n: g.n, ms: Math.round(g.durS * 1000), at: best.at, elapsed: g.elS == null ? null : Math.round(g.elS * 1000) });
+    });
+    out.forEach(function (r) {
+      r.sessions.sort(function (a, b) { return a.at - b.at; });
+      let cum = 0;
+      r.sessions.forEach(function (s, i) { s.n = i + 1; cum += s.ms; if (s.elapsed == null) s.elapsed = cum; });
+      delete r.o;
+    });
+    return out;
+  }
+  function runsFromSheets(sheets) {
+    const by = function (n) { return sheets.filter(function (s) { return norm(s.name) === n; })[0]; };
+    const rs = by('runs') || sheets[0], ss = by('sessions') || sheets[1];
+    if (!rs || !rs.rows.length) throw new Error('format');
+    return buildRuns(readRunRows(rs.rows), ss && ss.rows.length ? readLogRows(ss.rows) : []);
+  }
+  function runsFromCsv(text) {
+    const rows = parseCSV(text), hm = headerMap(rows[0]), col = function (n) { return findCol(hm, n); };
+    const iName = col(['name']), iSd = col(['start date']), iSt = col(['start time']), iN = col(['session #']), iDur = col(['session (h:mm:ss)', 'duration (h:mm:ss)']), iAt = col(['logged at']);
+    const runObjs = [], logs = [], seen = {};
+    rows.slice(1).forEach(function (row) {
+      const one = readRunRows([rows[0], row])[0]; if (!one) return;
+      const key = [row[iName], row[iSd], row[iSt]].join('|');
+      if (seen[key] === undefined) { seen[key] = runObjs.length; runObjs.push(one); }
+      if (iN >= 0 && iDur >= 0 && iAt >= 0 && String(row[iN]).trim() !== '') {
+        const dur = toSecs(row[iDur]), at = toSecs(row[iAt]);
+        if (dur != null && at != null) logs.push({ runIdx: seen[key], day: one.startDay, name: one.name, n: Number(row[iN]), durS: dur, atT: at, elS: null });
+      }
+    });
+    if (!runObjs.length) throw new Error('format');
+    return buildRuns(runObjs, logs);
+  }
+
+  async function importFile(file) {
+    try {
+      const buf = await file.arrayBuffer(), u8 = new Uint8Array(buf);
+      if (u8[0] === 0x50 && u8[1] === 0x4B) { addSessions(runsFromSheets(await readXlsx(buf)), 'before importing a file', 'Imported'); return; }
+      const text = new TextDecoder().decode(buf).replace(/^\uFEFF/, '');
+      if (/^\s*[\[{]/.test(text)) { const d = JSON.parse(text); addSessions(Array.isArray(d) ? d : d.runs, 'before importing a file'); }
+      else addSessions(runsFromCsv(text), 'before importing a file', 'Imported');
+    } catch (e) {
+      toast(e && e.message === 'no inflate' ? 'This browser cannot open Excel files. Use the CSV export instead.' : 'That file could not be read. Use the backup file, or the Excel or CSV from History.');
+    }
   }
   function restoreBackup(b) {
     try { const d = JSON.parse(b.raw); addSessions(d.runs, 'before restoring a copy'); } catch (e) { toast('That copy could not be read.'); }
@@ -1162,10 +1338,11 @@ button, input { font: inherit; color: inherit; }
     const row = el('div', 'row');
     const dlb = el('button', 'btn sm primary', 'Download backup'); dlb.type = 'button'; dlb.addEventListener('click', downloadBackup);
     const rsb = el('button', 'btn sm', 'Restore from file'); rsb.type = 'button';
-    const inp = el('input'); inp.type = 'file'; inp.accept = '.json,application/json'; inp.hidden = true;
+    const inp = el('input'); inp.type = 'file'; inp.accept = '.json,.xlsx,.csv,application/json,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'; inp.hidden = true;
     inp.addEventListener('change', function () { if (inp.files && inp.files[0]) importFile(inp.files[0]); inp.value = ''; });
     rsb.addEventListener('click', function () { inp.click(); });
     row.append(dlb, rsb, inp); card.append(row);
+    card.append(el('p', '', 'Restore works with the backup file, or with the Excel or CSV you exported from History. It only adds sessions that are missing; nothing is overwritten.'));
     if (backs.length) {
       card.append(el('p', 'bk-title', 'Automatic copies (a copy is kept before anything is deleted)'));
       backs.slice(0, 5).forEach(function (b) {
@@ -1662,7 +1839,8 @@ button, input { font: inherit; color: inherit; }
     const logs = (r.sessions || []).length, out = [];
     out.push(logs ? plural(logs, 'log') : 'no logs');
     out.push(paused >= 1000 ? 'paused ' + (est ? '≈ ' : '') + human(paused) + ' (' + plural(pn || 1, 'pause') + ')' : 'no pauses');
-    if (r.mode === 'down') out.push(r.total >= r.target - 999 ? 'finished the whole ' + human(r.target) + ' countdown ✓' : pctOf(r.total, r.target) + '% of a ' + human(r.target) + ' countdown');
+    if (r.mode === 'down' && !(r.target > 0)) out.push('countdown');
+    else if (r.mode === 'down') out.push(r.total >= r.target - 999 ? 'finished the whole ' + human(r.target) + ' countdown ✓' : pctOf(r.total, r.target) + '% of a ' + human(r.target) + ' countdown');
     return out.join(' · ');
   }
   /* the same facts as a sentence */
